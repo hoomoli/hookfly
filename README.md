@@ -197,6 +197,8 @@ A migration copies available pipeline events into a separate lightweight observa
 
 The management UI opens `GET /api/v1/changes/stream` for data invalidations separately from notification preferences. Each connection starts with an invalidation, including reconnects. Visible lists, inspectors, and statistics coalesce invalidations before re-requesting data; active views also poll every second and idle views every 30 seconds as a fallback. Hidden views pause requests and reload when visible. Both SSE endpoints require event-read permission, disable proxy buffering, and send a heartbeat every 25 seconds.
 
+The frontend resolves its backend through Docker DNS (`127.0.0.11`) with a five-second cache. Both API and event-stream routes resolve the upstream at request time, allowing new requests to recover after the backend changes address without restarting the frontend. Existing event streams still need to reconnect if their backend connection closes.
+
 ## Development and images
 
 Run the same primary checks as CI:
@@ -214,6 +216,7 @@ scripts/check-repository.sh
 ruby scripts/check-container-workflow.rb
 docker build -f Dockerfile.backend -t hookfly-backend:test .
 docker build -f web/Dockerfile -t hookfly-frontend:test web
+python3 scripts/test-nginx-dns.py --image hookfly-frontend:test
 ```
 
 Pushes and manual runs first scan the current tracked tree and complete Git history for secrets with read-only repository permissions. After that gate passes, CI runs repository policy, Go, frontend, and separate backend/frontend image verification. A push to `main` builds the two release images in parallel for native `linux/amd64`. A manual **Run workflow** invocation on `main` uses native `ubuntu-24.04-arm` runners to build `linux/arm64`; it does not use QEMU.
