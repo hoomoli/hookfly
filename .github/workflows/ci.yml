@@ -66,6 +66,8 @@ jobs:
       - run: npm test -- --run
       - run: npm run build
       - run: node scripts/check-bundle-budget.mjs
+      - name: Verify proxy recovery after backend address changes
+        run: python3 ../scripts/test-nginx-dns.py
 
   container-backend:
     needs: secret-scan
