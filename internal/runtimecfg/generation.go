@@ -17,6 +17,7 @@ import (
 	"github.com/hoomoli/hookfly/internal/domain"
 	"github.com/hoomoli/hookfly/internal/github"
 	"github.com/hoomoli/hookfly/internal/gitlab"
+	"github.com/hoomoli/hookfly/internal/harbor"
 	"github.com/hoomoli/hookfly/internal/httptarget"
 	"github.com/hoomoli/hookfly/internal/provider"
 	"github.com/hoomoli/hookfly/internal/store"
@@ -34,6 +35,7 @@ type Target struct {
 	Client         *dokploy.Client
 	Type           string
 	HTTP           *HTTPExecutable
+	Forward        *ForwardExecutable
 	PollInterval   time.Duration
 	PollTimeout    time.Duration
 	Snapshot       []byte
@@ -44,6 +46,11 @@ type Target struct {
 type HTTPExecutable struct {
 	Client  *httptarget.Client
 	Request httptarget.Request
+}
+
+// ForwardExecutable is the immutable client for one raw webhook destination.
+type ForwardExecutable struct {
+	Client *httptarget.ForwardClient
 }
 
 // Generation contains all projections that must change atomically after a reload.
@@ -132,7 +139,7 @@ func compileBundle(bundle *config.Bundle, logger *slog.Logger) (*Generation, err
 	generation := &Generation{
 		bundle: candidate, connections: make(map[string]*connection, len(candidate.DokployConnections)),
 		targets:          make(map[string]*Target, len(candidate.Targets)),
-		sources:          make(map[sourceKey]*Source, len(candidate.GitLabSources)+len(candidate.GitHubSources)),
+		sources:          make(map[sourceKey]*Source, len(candidate.GitLabSources)+len(candidate.GitHubSources)+len(candidate.HarborSources)),
 		gitLabSources:    make(map[[sha256.Size]byte]*Source, len(candidate.GitLabSources)),
 		repositoryLimits: make(map[store.RepositoryKey]int), routes: append([]config.Route(nil), candidate.Routes...),
 	}
@@ -172,6 +179,9 @@ func compileBundle(bundle *config.Bundle, logger *slog.Logger) (*Generation, err
 	for _, configured := range candidate.GitHubSources {
 		generation.addSource("github", configured.ID, github.New(configured.Secret), configured.Repositories)
 	}
+	for _, configured := range candidate.HarborSources {
+		generation.addSource("harbor", configured.ID, harbor.New(configured.Authorization), configured.Repositories)
+	}
 	for _, configured := range candidate.Targets {
 		targetTimeout := timeout
 		if configured.PollTimeout != nil && configured.PollTimeout.Duration > 0 {
@@ -203,6 +213,21 @@ func compileBundle(bundle *config.Bundle, logger *slog.Logger) (*Generation, err
 				return nil, fmt.Errorf("encode target binding: %w", err)
 			}
 			generation.targets[configured.ID] = &Target{ID: configured.ID, Type: configured.Type, ConnectionID: configured.Connection, HTTP: &HTTPExecutable{Client: client, Request: httpRequest}, PollInterval: interval, PollTimeout: targetTimeout, Snapshot: snapshot, BindingVersion: bindingVersion, Fingerprint: httpBindingFingerprint(bindingVersion, connection.ID, connection.BaseURL, httpSnapshot)}
+		case "forward":
+			canonical, err := httptarget.CanonicalForwardURL(configured.URL)
+			if err != nil {
+				return nil, fmt.Errorf("compile forward target: %w", err)
+			}
+			client, err := httptarget.NewForwardClient(canonical, configured.Host, configured.AllowPrivateNetwork, http.DefaultClient)
+			if err != nil {
+				return nil, fmt.Errorf("compile forward target: %w", err)
+			}
+			forwardSnapshot := forwardTargetSnapshot{URL: canonical, Host: configured.Host, AllowPrivateNetwork: configured.AllowPrivateNetwork}
+			snapshot, err := json.Marshal(targetSnapshot{BindingVersion: bindingVersion, ID: configured.ID, Type: configured.Type, Forward: &forwardSnapshot})
+			if err != nil {
+				return nil, fmt.Errorf("encode target binding: %w", err)
+			}
+			generation.targets[configured.ID] = &Target{ID: configured.ID, Type: configured.Type, Forward: &ForwardExecutable{Client: client}, PollInterval: interval, PollTimeout: targetTimeout, Snapshot: snapshot, BindingVersion: bindingVersion, Fingerprint: forwardBindingFingerprint(bindingVersion, forwardSnapshot)}
 		}
 	}
 	generation.digest = bundleDigest(candidate)
@@ -251,6 +276,7 @@ func cloneBundle(bundle *config.Bundle) *config.Bundle {
 	copyBundle := *bundle
 	copyBundle.GitLabSources = append([]config.GitLabSource(nil), bundle.GitLabSources...)
 	copyBundle.GitHubSources = append([]config.GitHubSource(nil), bundle.GitHubSources...)
+	copyBundle.HarborSources = append([]config.HarborSource(nil), bundle.HarborSources...)
 	copyBundle.DokployConnections = append([]config.DokployConnection(nil), bundle.DokployConnections...)
 	copyBundle.HTTPConnections = append([]config.HTTPConnection(nil), bundle.HTTPConnections...)
 	copyBundle.Targets = append([]config.Target(nil), bundle.Targets...)
@@ -262,6 +288,10 @@ func cloneBundle(bundle *config.Bundle) *config.Bundle {
 	for index := range copyBundle.GitHubSources {
 		copyBundle.GitHubSources[index].Repositories = append([]config.Repository(nil), bundle.GitHubSources[index].Repositories...)
 		cloneRepositoryLimits(copyBundle.GitHubSources[index].Repositories)
+	}
+	for index := range copyBundle.HarborSources {
+		copyBundle.HarborSources[index].Repositories = append([]config.Repository(nil), bundle.HarborSources[index].Repositories...)
+		cloneRepositoryLimits(copyBundle.HarborSources[index].Repositories)
 	}
 	for index := range copyBundle.Targets {
 		copyBundle.Targets[index].PollTimeout = cloneDuration(bundle.Targets[index].PollTimeout)
@@ -450,6 +480,10 @@ func cloneTarget(target *Target) *Target {
 		copyHTTP.Request.SuccessStatuses = append([]int(nil), target.HTTP.Request.SuccessStatuses...)
 		copyTarget.HTTP = &copyHTTP
 	}
+	if target.Forward != nil {
+		copyForward := *target.Forward
+		copyTarget.Forward = &copyForward
+	}
 	return &copyTarget
 }
 
@@ -559,13 +593,20 @@ func matchesOptional(expected *string, actual string) bool {
 }
 
 type targetSnapshot struct {
-	BindingVersion int                 `json:"binding_version"`
-	ID             string              `json:"id"`
-	Type           string              `json:"type"`
-	ResourceType   string              `json:"resource_type"`
-	ResourceID     string              `json:"resource_id"`
-	Connection     connectionSnapshot  `json:"connection"`
-	HTTP           *httpTargetSnapshot `json:"http,omitempty"`
+	BindingVersion int                    `json:"binding_version"`
+	ID             string                 `json:"id"`
+	Type           string                 `json:"type"`
+	ResourceType   string                 `json:"resource_type"`
+	ResourceID     string                 `json:"resource_id"`
+	Connection     connectionSnapshot     `json:"connection"`
+	HTTP           *httpTargetSnapshot    `json:"http,omitempty"`
+	Forward        *forwardTargetSnapshot `json:"forward,omitempty"`
+}
+
+type forwardTargetSnapshot struct {
+	URL                 string `json:"url"`
+	Host                string `json:"host"`
+	AllowPrivateNetwork bool   `json:"allow_private_network,omitempty"`
 }
 
 type httpTargetSnapshot struct {
@@ -640,6 +681,11 @@ func httpBindingFingerprint(version int, connectionID, baseURL string, request h
 	return bindingFingerprintFields(fmt.Sprintf("%d", version), "http", connectionID, baseURL, string(encoded))
 }
 
+func forwardBindingFingerprint(version int, target forwardTargetSnapshot) string {
+	encoded, _ := json.Marshal(target)
+	return bindingFingerprintFields(fmt.Sprintf("%d", version), "forward", string(encoded))
+}
+
 func bindingFingerprintFields(fields ...string) string {
 	hash := sha256.New()
 	for _, field := range fields {
@@ -669,18 +715,21 @@ func bundleDigest(bundle *config.Bundle) string {
 		BaseURL string `json:"base_url"`
 	}
 	type digestTarget struct {
-		ID              string                           `json:"id"`
-		Type            string                           `json:"type"`
-		Connection      string                           `json:"connection"`
-		ResourceType    string                           `json:"resource_type"`
-		ResourceID      string                           `json:"resource_id"`
-		PollTimeout     string                           `json:"poll_timeout,omitempty"`
-		Method          string                           `json:"method,omitempty"`
-		Path            string                           `json:"path,omitempty"`
-		Query           map[string]config.HTTPStringList `json:"query,omitempty"`
-		Headers         map[string]string                `json:"headers,omitempty"`
-		Body            *config.HTTPBody                 `json:"body,omitempty"`
-		SuccessStatuses []int                            `json:"success_statuses,omitempty"`
+		ID                  string                           `json:"id"`
+		Type                string                           `json:"type"`
+		Connection          string                           `json:"connection"`
+		ResourceType        string                           `json:"resource_type"`
+		ResourceID          string                           `json:"resource_id"`
+		PollTimeout         string                           `json:"poll_timeout,omitempty"`
+		Method              string                           `json:"method,omitempty"`
+		Path                string                           `json:"path,omitempty"`
+		Query               map[string]config.HTTPStringList `json:"query,omitempty"`
+		Headers             map[string]string                `json:"headers,omitempty"`
+		Body                *config.HTTPBody                 `json:"body,omitempty"`
+		SuccessStatuses     []int                            `json:"success_statuses,omitempty"`
+		URL                 string                           `json:"url,omitempty"`
+		Host                string                           `json:"host,omitempty"`
+		AllowPrivateNetwork bool                             `json:"allow_private_network,omitempty"`
 	}
 	type digestRoute struct {
 		ID       string            `json:"id"`
@@ -717,6 +766,9 @@ func bundleDigest(bundle *config.Bundle) string {
 	for _, source := range bundle.GitHubSources {
 		appendSource("github", source.ID, source.Repositories)
 	}
+	for _, source := range bundle.HarborSources {
+		appendSource("harbor", source.ID, source.Repositories)
+	}
 	sort.Slice(safe.Sources, func(left, right int) bool {
 		if safe.Sources[left].Provider != safe.Sources[right].Provider {
 			return safe.Sources[left].Provider < safe.Sources[right].Provider
@@ -734,7 +786,7 @@ func bundleDigest(bundle *config.Bundle) string {
 		if target.PollTimeout != nil {
 			pollTimeout = target.PollTimeout.Duration.String()
 		}
-		safe.Targets = append(safe.Targets, digestTarget{ID: target.ID, Type: target.Type, Connection: target.Connection, ResourceType: target.ResourceType, ResourceID: target.ResourceID, PollTimeout: pollTimeout, Method: target.Method, Path: target.Path, Query: cloneConfigHTTPQuery(target.Query), Headers: cloneStringMap(target.Headers), Body: cloneConfigHTTPBody(target.Body), SuccessStatuses: append([]int(nil), target.SuccessStatuses...)})
+		safe.Targets = append(safe.Targets, digestTarget{ID: target.ID, Type: target.Type, Connection: target.Connection, ResourceType: target.ResourceType, ResourceID: target.ResourceID, PollTimeout: pollTimeout, Method: target.Method, Path: target.Path, Query: cloneConfigHTTPQuery(target.Query), Headers: cloneStringMap(target.Headers), Body: cloneConfigHTTPBody(target.Body), SuccessStatuses: append([]int(nil), target.SuccessStatuses...), URL: target.URL, Host: target.Host, AllowPrivateNetwork: target.AllowPrivateNetwork})
 	}
 	for _, route := range bundle.Routes {
 		safe.Routes = append(safe.Routes, digestRoute{ID: route.ID, Priority: *route.Priority, Match: route.Match, Action: route.Action})
