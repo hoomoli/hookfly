@@ -65,6 +65,7 @@ export interface Repository {
 }
 
 export interface ConnectionSummary {
+  ssh_tunnel?: string;
   id: string;
   type: string;
   status: string;
@@ -245,4 +246,16 @@ export interface AuthSession {
     provider: "authentik" | "local";
   };
   expires_at?: string;
+}
+
+export interface SSHTunnelSummary {
+  id: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  status: string;
+  error?: string;
+  latency_ms?: number;
+  checked_at?: string;
+  destination_count: number;
 }
